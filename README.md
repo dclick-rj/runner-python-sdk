@@ -247,3 +247,108 @@ python -m build
 A publicação está configurada em `.github/workflows/publish.yml` para PyPI
 Trusted Publishing quando uma release do GitHub for publicada.
 
+
+## Execução gerenciada
+
+Use Python 3.9 a 3.12. O modo local continua sendo o padrão e mantém o
+comportamento sem envio quando falta configuração. Para exigir entrega,
+crie o cliente com `managed=True`. Configure `RUNNER_PROGRESS_URL` com a URL
+base HTTPS (HTTP somente em loopback), `RUNNER_PROGRESS_EXECUTION_ID` e
+`RUNNER_PROGRESS_TOKEN` no ambiente de execução. O identificador legado
+`RUNNER_EXECUTION_ID` também é aceito. Não registre as credenciais.
+
+```python
+import runner
+
+client = runner.RunnerProgressClient(managed=True)
+with runner.execution_context(client):
+    pedido = runner.get_current_request()
+    codigo = "RELATORIO"
+    unidade = "resumo-2026-01"
+    with runner.main_transaction(key="resumos", request_id=pedido["id"]) as tx:
+        if not runner.is_delivered(service_item_code=codigo, unit_key=unidade):
+            tx.add_item(
+                status="success",
+                service_item_code=codigo,
+                unit_key=unidade,
+                value={"arquivo": "resumo-01.pdf"},
+            )
+    runner.complete(status="success", output_data={"periodo": "2026-01"})
+```
+
+- `get_current_request()` retorna o pedido autorizado com `id`, `identification`,
+  `data` (objeto ou `None`) e `services`. Cada serviço traz seus `items`.
+- `is_delivered()` retorna um booleano. Mantenha a mesma chave para a mesma
+  unidade do pedido e serviço, inclusive ao retomar em outra execução.
+  Use outra chave para uma nova emissão intencional. Uma consulta negativa
+  não reserva a unidade. Proteja também os efeitos externos contra repetição.
+- Em modo gerenciado cada item exige código e chave. Listas e itens embutidos
+  aceitam `service_item_code` e `unit_key` ou `serviceItemCode` e `unitKey`.
+  O servidor pode recusar conteúdo divergente para a mesma chave.
+- `complete(status="error", output_data={})` comunica falha técnica.
+  Os estados de conclusão são `success` e `error`. A conclusão retorna
+  `{"ok": True}`. A entrega é registrada por item. O aviso legado
+  `set_completion_status()` continua independente.
+- Chame `renew()` antes da expiração para obter a nova validade em `expiresAt`.
+  A renovação é explícita.
+- Configuração ausente, falha de transporte e rejeição geram
+  `RunnerProgressError`. Entradas inválidas podem gerar `ValueError`.
+  Se o bloco falhar, a exceção de negócio é preservada mesmo se o reporte falhar.
+- Leituras, envios sequenciados e conclusão com o mesmo corpo têm até três
+  tentativas, com esperas de 0,25 e 0,5 s, em timeout, interrupção da conexão
+  ou HTTP 408, 429, 500, 502, 503 e 504. A sequência, o horário e o conteúdo
+  permanecem iguais. Renovação, aviso legado e chamadas locais têm uma tentativa.
+  Corrija a entrada (400), credencial (401), permissão (403) ou conflito (409)
+  antes de prosseguir.
+- Para trabalhos concorrentes, crie um cliente por tarefa com
+  `RunnerProgressConfig(progress_url=base, execution_id=execucao, token=credencial)`
+  e passe essa configuração a `RunnerProgressClient(config, managed=True)`.
+  Entre em `execution_context` dentro da thread. Evite alterar o ambiente global.
+  A sequência é compartilhada por execução e URL no mesmo processo.
+
+### Compatibilidade e concorrência
+
+O modo gerenciado exige um servidor que reconheça as chaves por unidade,
+ofereça consulta, renovação e conclusão e responda com sucesso HTTP 2xx
+ao receber novamente um envio idêntico já gravado. A permissão de HTTP em
+loopback facilita testes. Para o endpoint local do Electron, mantenha o
+modo local. Ele pode recusar uma sequência repetida com 409. A SDK propaga
+esse conflito porque a resposta não confirma qual conteúdo foi gravado.
+
+Nas operações seguras, a SDK também repete falhas temporárias de DNS,
+rede ou destino inalcançável e interrupções da negociação TLS. Falhas de
+validação de certificado e nomes inexistentes encerram a tentativa.
+
+Uma thread do pool não herda automaticamente o contexto. Sem vínculo
+explícito, as funções de módulo usam o cliente padrão, que pode retornar
+`noop=True` e `ok=True` sem enviar dados. A chamada `execution_context(config)`
+cria um cliente local. Passe o cliente gerenciado dentro de cada tarefa ou
+use uma cópia independente de `copy_context()` por submissão.
+
+Antes de chamar `complete()`, aguarde todos os trabalhos com `future.result()`
+ou `join()` e trate os erros. A conclusão aguarda o envio sequenciado em
+andamento e suas retentativas na mesma execução, mas não conhece tarefas
+que ainda não começaram a enviar.
+
+## Notas da candidata e reversão
+
+A candidata mantém os metadados 0.2.0. Acrescenta o modo gerenciado opcional
+e corrige `RequestEventStatus.SUCESSO` para `"sucesso"`. Para informar erro,
+use `RequestEventStatus.ERRO` ou `"erro"`. Scripts locais podem continuar
+usando as chamadas anteriores.
+
+Guarde o wheel anterior e seu SHA-256 antes da atualização. Como os dois
+artefatos podem ter a mesma versão, fixe o commit completo e o hash do wheel
+no registro da instalação. Confira o hash com `python -m pip hash` e instale
+o arquivo validado em ambiente virtual limpo.
+
+```bash
+python -m pip install --force-reinstall ./dist/runner_python_sdk-0.2.0-py3-none-any.whl
+python -m pip check
+```
+
+Para reverter, restaure o script anterior junto com seu ambiente ou reinstale
+o wheel guardado com `python -m pip install --force-reinstall ./anterior/runner_python_sdk-0.2.0-py3-none-any.whl`.
+Execute um teste local antes de retomar os trabalhos. A pinagem
+`runner-python-sdk==0.2.0` sozinha não distingue esses builds.
+
