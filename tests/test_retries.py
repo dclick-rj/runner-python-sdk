@@ -112,6 +112,7 @@ def test_openssl_unexpected_eof():
         (socket.gaierror(socket.EAI_AGAIN, "dns"), 3),
         (OSError(errno.ENETUNREACH, "offline"), 3),
         (ssl.SSLEOFError(), 3),
+        (ssl.SSLZeroReturnError(), 3),
         (ssl.SSLCertVerificationError(), 1),
         (socket.gaierror(socket.EAI_NONAME, "dns"), 1),
         (PermissionError(), 1),

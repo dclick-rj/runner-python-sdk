@@ -1213,7 +1213,7 @@ def _transient(exc: BaseException) -> bool:
         return exc.errno == socket.EAI_AGAIN
     if isinstance(exc, ssl.SSLError):
         # Older Python builds can expose OpenSSL 3 EOF as a generic SSLError.
-        return isinstance(exc, ssl.SSLEOFError) or (
+        return isinstance(exc, (ssl.SSLEOFError, ssl.SSLZeroReturnError)) or (
             getattr(exc, "reason", None) == "UNEXPECTED_EOF_WHILE_READING"
         )
     # socket.timeout is distinct from TimeoutError on Python 3.9.
@@ -1277,7 +1277,7 @@ class _ManagedSocket(ssl.SSLSocket):
         try:
             return super().do_handshake(block)
         except FileNotFoundError as exc:
-            # Python 3.9 can surface stale ENOENT on EOF during a TLS handshake.
+            # Python can surface stale ENOENT on EOF during a TLS handshake.
             # Never reinterpret errors for actual files or certificate validation.
             if exc.filename is not None:
                 raise
@@ -1288,7 +1288,7 @@ class _ManagedSocket(ssl.SSLSocket):
 def _tls_context() -> ssl.SSLContext:
     # Reuse verified trust settings across retries without sharing connections.
     context = ssl.create_default_context()
-    if sys.version_info[:2] == (3, 9):
+    if sys.version_info < (3, 11):
         context.sslsocket_class = _ManagedSocket
     return context
 
