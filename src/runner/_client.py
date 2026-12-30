@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
 import os
+import socket
+import ssl
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+from functools import lru_cache
 from http.client import IncompleteRead
 from typing import (
     Any,
@@ -25,7 +29,13 @@ from typing import (
 )
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import (
+    HTTPRedirectHandler,
+    HTTPSHandler,
+    Request,
+    build_opener,
+    urlopen,
+)
 
 from typing_extensions import Literal
 
@@ -240,14 +250,16 @@ class RunnerProgressClient:
         if not self.managed or not endpoint:
             raise RunnerProgressError("This operation requires managed=True.")
         url = endpoint.rsplit("/", 1)[0] + path
-        _, response = _deliver(
-            self._getter if payload is None else self._sender,
-            url,
-            payload or {},
-            self._headers(),
-            self.config.timeout,
-            safe=payload is None or path == "/complete",
-        )
+        # Completion must wait for in-flight retries, even on another client.
+        with _sequence_for(endpoint).lock if path == "/complete" else nullcontext():
+            _, response = _deliver(
+                self._getter if payload is None else self._sender,
+                url,
+                json.dumps(payload or {}, allow_nan=False),
+                self._headers(),
+                self.config.timeout,
+                safe=payload is None or path == "/complete",
+            )
         if not isinstance(response, dict):
             raise RunnerProgressError("Invalid managed response.")
         return response
@@ -545,7 +557,9 @@ class RunnerProgressClient:
         self,
         item: TransactionItemInput,
     ) -> JsonObject:
-        unit_key = item.get("unit_key", item.get("unitKey"))
+        unit_key = item.get("unit_key")
+        if unit_key is None:
+            unit_key = item.get("unitKey")
         service_item_code = item.get("service_item_code")
         if service_item_code is None:
             service_item_code = item.get("serviceItemCode")
@@ -609,19 +623,21 @@ class RunnerProgressClient:
         sequence = _sequence_for(endpoint)
         with sequence.lock:
             seq = sequence.next_seq
-            sequence.next_seq += 1
-            try:
-                body = {"seq": seq, **payload}
-                if self.managed:
-                    status_code, response = _deliver(
-                        self._sender, url, body, headers, self.config.timeout, safe=True
-                    )
-                else:
+            body = {"seq": seq, **payload}
+            if self.managed:
+                frozen = json.dumps(body, allow_nan=False)
+                sequence.next_seq += 1
+                status_code, response = _deliver(
+                    self._sender, url, frozen, headers, self.config.timeout, safe=True
+                )
+            else:
+                sequence.next_seq += 1
+                try:
                     status_code, response = self._sender(
                         url, body, headers, self.config.timeout
                     )
-            except Exception as exc:  # noqa: BLE001 - strict mode re-raises below.
-                return self._failure(seq, str(exc), exc)
+                except Exception as exc:
+                    return self._failure(seq, str(exc), exc)
 
         if status_code < 200 or status_code >= 300:
             message = _error_message_from_response(status_code, response)
@@ -649,7 +665,12 @@ class RunnerProgressClient:
         try:
             if self.managed:
                 status_code, response = _deliver(
-                    self._sender, url, payload, headers, self.config.timeout, safe=False
+                    self._sender,
+                    url,
+                    json.dumps(payload, allow_nan=False),
+                    headers,
+                    self.config.timeout,
+                    safe=False,
                 )
             else:
                 status_code, response = self._sender(
@@ -1184,25 +1205,39 @@ def _validate_managed_config(config: RunnerProgressConfig) -> None:
         raise RunnerProgressError("Invalid or missing managed configuration.")
 
 
+def _transient(exc: BaseException) -> bool:
+    if isinstance(exc, URLError):
+        exc = exc.reason
+    if isinstance(exc, socket.gaierror):
+        return exc.errno == socket.EAI_AGAIN
+    if isinstance(exc, ssl.SSLError):
+        return isinstance(exc, ssl.SSLEOFError)
+    # socket.timeout is distinct from TimeoutError on Python 3.9.
+    return isinstance(
+        exc, (socket.timeout, TimeoutError, ConnectionError, IncompleteRead)
+    ) or (
+        isinstance(exc, OSError)
+        and exc.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN)
+    )
+
+
 def _deliver(
     sender: Sender,
     url: str,
-    payload: JsonObject,
+    body: str,
     headers: Mapping[str, str],
     timeout: float,
     *,
     safe: bool,
 ) -> Tuple[int, Optional[JsonObject]]:
-    # Freeze nested caller data before the first attempt.
-    body = json.dumps(payload, allow_nan=False)
     attempts = 3 if safe else 1
     for attempt in range(attempts):
         try:
             code, result = sender(url, json.loads(body), dict(headers), timeout)
-        except (TimeoutError, ConnectionError, IncompleteRead):
+        except Exception as exc:
+            if not _transient(exc):
+                raise RunnerProgressError("Managed transport failed.") from None
             message = "Managed connection interrupted."
-        except Exception:
-            raise RunnerProgressError("Managed transport failed.") from None
         else:
             if 200 <= code < 300:
                 if result is not None and not isinstance(result, dict):
@@ -1233,18 +1268,23 @@ def _managed_post(
     return _managed_http(url, json.dumps(payload).encode(), headers, timeout)
 
 
+@lru_cache(maxsize=1)
+def _tls_context() -> ssl.SSLContext:
+    # Reuse verified trust settings across retries without sharing connections.
+    return ssl.create_default_context()
+
+
 def _managed_http(
     url: str, data: Optional[bytes], headers: Mapping[str, str], timeout: float
 ) -> Tuple[int, Optional[JsonObject]]:
     request = Request(url, data=data, headers=dict(headers))
     try:
-        with build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
+        handlers = [_NoRedirect()]
+        if request.type == "https":
+            handlers.append(HTTPSHandler(context=_tls_context()))
+        with build_opener(*handlers).open(request, timeout=timeout) as response:
             body = response.read()
             return response.status, json.loads(body) if body else None
     except HTTPError as exc:
         exc.close()
         return exc.code, None
-    except URLError as exc:
-        if isinstance(exc.reason, (ConnectionError, TimeoutError)):
-            raise exc.reason from None
-        raise

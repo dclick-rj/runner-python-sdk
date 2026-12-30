@@ -306,6 +306,30 @@ with runner.execution_context(client):
   Entre em `execution_context` dentro da thread. Evite alterar o ambiente global.
   A sequência é compartilhada por execução e URL no mesmo processo.
 
+### Compatibilidade e concorrência
+
+O modo gerenciado exige um servidor que reconheça as chaves por unidade,
+ofereça consulta, renovação e conclusão e responda com sucesso HTTP 2xx
+ao receber novamente um envio idêntico já gravado. A permissão de HTTP em
+loopback facilita testes. Para o endpoint local do Electron, mantenha o
+modo local. Ele pode recusar uma sequência repetida com 409. A SDK propaga
+esse conflito porque a resposta não confirma qual conteúdo foi gravado.
+
+Nas operações seguras, a SDK também repete falhas temporárias de DNS,
+rede ou destino inalcançável e interrupções da negociação TLS. Falhas de
+validação de certificado e nomes inexistentes encerram a tentativa.
+
+Uma thread do pool não herda automaticamente o contexto. Sem vínculo
+explícito, as funções de módulo usam o cliente padrão, que pode retornar
+`noop=True` e `ok=True` sem enviar dados. A chamada `execution_context(config)`
+cria um cliente local. Passe o cliente gerenciado dentro de cada tarefa ou
+use uma cópia independente de `copy_context()` por submissão.
+
+Antes de chamar `complete()`, aguarde todos os trabalhos com `future.result()`
+ou `join()` e trate os erros. A conclusão aguarda o envio sequenciado em
+andamento e suas retentativas na mesma execução, mas não conhece tarefas
+que ainda não começaram a enviar.
+
 ## Notas da candidata e reversão
 
 A candidata mantém os metadados 0.2.0. Acrescenta o modo gerenciado opcional
