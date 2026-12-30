@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import threading
@@ -182,6 +183,25 @@ class TransactionReportResult:
         )
 
 
+class _ExecutionSequence:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.next_seq = 0
+
+
+# Keep the high-water mark across client lifetimes, without retaining credentials.
+_sequences: dict[bytes, _ExecutionSequence] = {}
+_sequences_lock = threading.Lock()
+
+
+def _sequence_for(endpoint: str) -> _ExecutionSequence:
+    key = hashlib.sha256(endpoint.encode()).digest()
+    with _sequences_lock:
+        if key not in _sequences:
+            _sequences[key] = _ExecutionSequence()
+        return _sequences[key]
+
+
 class RunnerProgressClient:
     def __init__(
         self,
@@ -193,8 +213,6 @@ class RunnerProgressClient:
         self.config = config or RunnerProgressConfig.from_env()
         self.raise_on_error = raise_on_error
         self._sender = sender or _send_json
-        self._lock = threading.Lock()
-        self._next_seq = 0
 
     @property
     def is_available(self) -> bool:
@@ -483,8 +501,10 @@ class RunnerProgressClient:
         if not self.config.is_available or url is None or self.config.token is None:
             return TransactionReportResult(sent=False, noop=True)
 
-        seq = self._reserve_seq()
-        payload_with_seq = {"seq": seq, **payload}
+        endpoint = self.config.transaction_url()
+        if endpoint is None:
+            return TransactionReportResult(sent=False, noop=True)
+
         headers = {
             "Authorization": f"Bearer {self.config.token}",
             "Content-Type": "application/json",
@@ -492,15 +512,19 @@ class RunnerProgressClient:
             "User-Agent": "runner-python-sdk/0.2.0",
         }
 
-        try:
-            status_code, response = self._sender(
-                url,
-                payload_with_seq,
-                headers,
-                self.config.timeout,
-            )
-        except Exception as exc:  # noqa: BLE001 - strict mode re-raises below.
-            return self._failure(seq, str(exc), exc)
+        sequence = _sequence_for(endpoint)
+        with sequence.lock:
+            seq = sequence.next_seq
+            sequence.next_seq += 1
+            try:
+                status_code, response = self._sender(
+                    url,
+                    {"seq": seq, **payload},
+                    headers,
+                    self.config.timeout,
+                )
+            except Exception as exc:  # noqa: BLE001 - strict mode re-raises below.
+                return self._failure(seq, str(exc), exc)
 
         if status_code < 200 or status_code >= 300:
             message = _error_message_from_response(status_code, response)
@@ -550,12 +574,6 @@ class RunnerProgressClient:
             status_code=status_code,
             response=response,
         )
-
-    def _reserve_seq(self) -> int:
-        with self._lock:
-            seq = self._next_seq
-            self._next_seq += 1
-            return seq
 
     def _failure_without_seq(self, message: str) -> TransactionReportResult:
         if self.raise_on_error:

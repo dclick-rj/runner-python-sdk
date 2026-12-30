@@ -145,25 +145,59 @@ async def executar(token_a, token_b):
     await asyncio.gather(processar("a", token_a), processar("b", token_b))
 ```
 
-Cada entrada com uma configuração cria um cliente com sequência iniciada
-em zero. Para personalizar o transporte ou ativar `raise_on_error`, passe
-um `RunnerProgressClient` a `runner.execution_context(client)`. Reutilizar o
-mesmo cliente compartilha o contador e o transporte. Uma transação mantém
-o cliente que a criou.
-
+Cada entrada com uma configuração cria um cliente. Para personalizar o
+transporte ou ativar `raise_on_error`, passe um `RunnerProgressClient` a
+`runner.execution_context(client)`. Uma transação mantém o cliente que a criou.
 Ao sair do bloco, inclusive por exceção, o SDK restaura o cliente anterior.
-Fora dos contextos, as funções continuam usando o cliente padrão, configurado
-na primeira chamada pelas variáveis de ambiente abaixo.
+Fora dos contextos, as funções usam o cliente padrão, configurado na primeira
+chamada pelas variáveis de ambiente abaixo.
 
-- **Tarefas** criadas com `asyncio.create_task` herdam o cliente ativo na
-  criação. Aguarde as subtarefas antes de encerrar a execução.
-- **Threads** recebem o contexto via `asyncio.to_thread`, que também evita
-  bloquear o loop com as chamadas HTTP síncronas. Com `ThreadPoolExecutor`,
-  use `pool.submit(contextvars.copy_context().run, funcao)` com uma nova
-  cópia por envio.
-- **Processos** devem receber a configuração por um canal seguro e abrir
-  seu próprio contexto no processo de destino. Não dependa de estado herdado
-  por `fork`. Os contadores são locais a cada cliente.
+No mesmo processo, todos os clientes que usam a mesma URL de progresso
+(ignorando barras finais) e o mesmo ID de execução compartilham a sequência
+de transações e itens, inclusive o cliente padrão. A sequência começa em zero
+e continua ao reabrir o contexto ou trocar o token. Cada tentativa consome um
+número. O próximo envio dessa execução aguarda o retorno do anterior.
+Outras execuções podem enviar em paralelo. Um transporte personalizado não
+deve chamar novamente o envio para a mesma execução enquanto atende uma chamada.
+
+### Tarefas e threads
+
+Em funções `async def`, use `with runner.execution_context(config)` dentro
+da função, como no exemplo acima. Como decorador de uma função assíncrona,
+o contexto termina na criação da corrotina, antes de seu corpo executar.
+Tarefas criadas com `asyncio.create_task` herdam o contexto da criação.
+Aguarde as subtarefas antes de encerrar a execução.
+
+`asyncio.to_thread` propaga o contexto e evita bloquear o loop durante o
+HTTP síncrono. Com `ThreadPoolExecutor.submit` ou `loop.run_in_executor`,
+copie o contexto a cada envio. Sem a cópia, um worker sem contexto próprio
+usa o cliente padrão, mesmo quando a tarefa que o chamou tem um cliente ativo.
+
+```python
+from contextvars import copy_context
+
+# Com um ThreadPoolExecutor já criado, em código síncrono
+with runner.execution_context(config):
+    future = pool.submit(copy_context().run, runner.report_transaction, key="lote")
+    result = future.result()
+
+
+async def enviar(pool, config):
+    loop = asyncio.get_running_loop()
+    with runner.execution_context(config):
+        return await loop.run_in_executor(
+            pool, copy_context().run, lambda: runner.report_transaction(key="lote")
+        )
+```
+
+### Limites
+
+O SDK mantém um resumo da URL de transações, um contador e uma trava por
+execução usada até o processo terminar. Esse registro não guarda tokens nem
+clientes e cresce com o número de execuções distintas. Use a mesma URL e um
+único processo para publicar cada execução. Aliases de URL, processos separados
+e reinícios não compartilham a sequência. Após um timeout, o SDK não controla
+quando o servidor concluirá a requisição anterior.
 
 ## Ambiente do Runner
 

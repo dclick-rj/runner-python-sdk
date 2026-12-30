@@ -1,5 +1,9 @@
 import asyncio
 import os
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from dataclasses import replace
+from threading import Event, Lock
 from unittest.mock import Mock
 
 import pytest
@@ -74,10 +78,93 @@ def test_nested_error_restores_outer_client_and_legacy_environment(monkeypatch):
     assert runner.create_transaction(key="last").creation_result.seq == 1
 
 
-def test_reusing_config_starts_fresh_and_propagates_to_thread(monkeypatch):
-    monkeypatch.setattr(_client, "_send_json", Mock(return_value=(200, {})))
-    settings = config("worker")
-    for _ in range(2):
-        with runner.execution_context(settings) as client:
-            assert asyncio.run(asyncio.to_thread(runner.get_default_client)) is client
-            assert runner.report_transaction(key="batch").seq == 0
+class Receiver:
+    def __init__(self):
+        self.last = {}
+        self.lock = Lock()
+
+    def __call__(self, url, payload, headers, timeout):
+        endpoint = url.split("/transactions")[0]
+        with self.lock:
+            if payload["seq"] <= self.last.get(endpoint, -1):
+                return 409, {"error": "stale_sequence"}
+            self.last[endpoint] = payload["seq"]
+        return 200, {"transaction": {"id": "tx"}}
+
+
+def test_reopening_execution_continues_after_item_and_token_change(monkeypatch):
+    monkeypatch.setattr(_client, "_send_json", Receiver())
+    settings = config("reopen")
+    with runner.execution_context(settings):
+        tx = runner.create_transaction(key="batch")
+        assert tx.creation_result.seq == 0
+        assert tx.add_item(status="success", value="a").ok
+
+    renewed = replace(settings, progress_url=settings.progress_url + "/", token="new")
+    with runner.execution_context(renewed):
+        result = runner.report_transaction(key="batch")
+        assert result.ok and result.seq == 2
+
+
+def test_default_and_context_order_sends_without_blocking_other_runs(monkeypatch):
+    receiver = Receiver()
+    entered, release, started, overtook = (Event() for _ in range(4))
+    settings = config("shared")
+
+    def sender(url, payload, headers, timeout):
+        if payload["transactionKey"] == "first":
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError
+        elif payload["transactionKey"] == "second":
+            overtook.set()
+        return receiver(url, payload, headers, timeout)
+
+    monkeypatch.setattr(_client, "_send_json", sender)
+    monkeypatch.setattr(
+        _client, "_default_client", runner.RunnerProgressClient(settings)
+    )
+
+    def report(cfg, key):
+        with runner.execution_context(cfg):
+            started.set()
+            return runner.report_transaction(key=key)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(runner.report_transaction, key="first")
+        try:
+            assert entered.wait(2)
+            second = pool.submit(report, settings, "second")
+            assert started.wait(2)
+            for other in (
+                replace(settings, execution_id="other"),
+                replace(settings, progress_url="https://other.example.org"),
+            ):
+                result = pool.submit(report, other, "other").result(timeout=2)
+                assert result.ok and result.seq == 0
+            assert not overtook.wait(0.1)
+        finally:
+            release.set()
+        results = [first.result(), second.result()]
+        assert all(result.ok for result in results)
+        assert [result.seq for result in results] == [0, 1]
+
+
+def test_reused_worker_only_sees_explicitly_copied_context(monkeypatch):
+    default = runner.RunnerProgressClient(config("fallback"), sender=Receiver())
+    monkeypatch.setattr(_client, "_default_client", default)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        get = runner.get_default_client
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for name in ("one", "two"):
+                with runner.execution_context(config(name)) as client:
+                    assert await asyncio.to_thread(get) is client
+                    assert pool.submit(copy_context().run, get).result() is client
+                    assert pool.submit(get).result() is default
+                    copied = await loop.run_in_executor(pool, copy_context().run, get)
+                    assert copied is client
+                    assert await loop.run_in_executor(pool, get) is default
+
+    asyncio.run(run())

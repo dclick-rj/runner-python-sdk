@@ -211,7 +211,7 @@ def test_create_transaction_can_send_initial_item() -> None:
     client = RunnerProgressClient(
         RunnerProgressConfig(
             progress_url="http://127.0.0.1:32123",
-            execution_id="execution-1",
+            execution_id="execution-initial",
             token="token-1",
         ),
         sender=sender,
@@ -268,7 +268,7 @@ def test_transaction_items_send_the_service_item_code() -> None:
     client = RunnerProgressClient(
         RunnerProgressConfig(
             progress_url="http://127.0.0.1:32123",
-            execution_id="execution-1",
+            execution_id="execution-service",
             token="token-1",
         ),
         sender=sender,
@@ -343,7 +343,7 @@ def test_transaction_add_items_sends_public_item_status_values() -> None:
     client = RunnerProgressClient(
         RunnerProgressConfig(
             progress_url="http://127.0.0.1:32123",
-            execution_id="execution-1",
+            execution_id="execution-statuses",
             token="token-1",
         ),
         sender=sender,
@@ -377,12 +377,12 @@ def test_transaction_add_items_sends_public_item_status_values() -> None:
     ]
 
 
-def test_sequence_increments_monotonically_per_client() -> None:
+def test_sequence_increments_monotonically_per_execution() -> None:
     sender = RecordingSender()
     client = RunnerProgressClient(
         RunnerProgressConfig(
             progress_url="http://127.0.0.1:32123",
-            execution_id="execution-1",
+            execution_id="execution-sequence",
             token="token-1",
         ),
         sender=sender,
@@ -470,7 +470,7 @@ def test_main_transaction_reports_running_then_success() -> None:
     client = RunnerProgressClient(
         RunnerProgressConfig(
             progress_url="http://127.0.0.1:32123",
-            execution_id="execution-1",
+            execution_id="execution-main",
             token="token-1",
         ),
         sender=sender,
