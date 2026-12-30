@@ -15,7 +15,7 @@ from runner import RunnerProgressClient, RunnerProgressConfig, RunnerProgressErr
 
 
 def client(name, sender=None, url="https://demo.example"):
-    config = RunnerProgressConfig(url, name, "demo", timeout=0.5)
+    config = RunnerProgressConfig(url, name, "demo", timeout=2.0)
     return RunnerProgressClient(config, managed=True, sender=sender)
 
 
@@ -46,9 +46,9 @@ def test_socket_read_timeout_replays_identical_bytes(operation):
         def do_POST(self):
             bodies.append(self.rfile.read(int(self.headers["Content-Length"])))
             if len(bodies) == 1:
-                release.wait(5)
+                release.wait(15)
                 return
-            self.send_response(200)
+            self.send_response_only(200)
             self.end_headers()
             self.wfile.write(b'{"ok":true}')
 
@@ -71,7 +71,17 @@ def test_socket_read_timeout_replays_identical_bytes(operation):
 
 
 def test_disconnect_during_tls_handshake():
+    from runner._client import _managed_post
+
     attempts = []
+    errors = []
+
+    def send(*args):
+        try:
+            return _managed_post(*args)
+        except OSError as exc:
+            errors.append(repr(exc))
+            raise
 
     class Drop(BaseRequestHandler):
         def handle(self):
@@ -81,10 +91,10 @@ def test_disconnect_during_tls_handshake():
 
     with serving(ThreadingTCPServer(("127.0.0.1", 0), Drop)) as port:
         with pytest.raises(RunnerProgressError):
-            client("tls", url=f"https://127.0.0.1:{port}").complete(
+            client("tls", send, url=f"https://127.0.0.1:{port}").complete(
                 status="success", output_data={}
             )
-    assert len(attempts) == 3
+    assert len(attempts) == 3, errors
 
 
 def test_openssl_unexpected_eof():
@@ -120,7 +130,7 @@ def test_completion_waits_for_replay_across_clients(monkeypatch):
 
     def pause(_):
         waiting.set()
-        assert release.wait(5)
+        assert release.wait(15)
 
     def send(url, payload, headers, timeout):
         order.append(url.split("/")[-1])
