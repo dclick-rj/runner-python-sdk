@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -10,6 +12,7 @@ from typing import (
     Any,
     Callable,
     Iterable,
+    Iterator,
     Mapping,
     MutableMapping,
     Optional,
@@ -750,12 +753,39 @@ class Transaction:
         )
 
 
+_active_client: ContextVar[Optional[RunnerProgressClient]] = ContextVar(
+    "runner_active_client", default=None
+)
+
+
+@contextmanager
+def execution_context(
+    client: Union[RunnerProgressClient, RunnerProgressConfig],
+) -> Iterator[RunnerProgressClient]:
+    """Bind a client or create a fresh one from a config for this execution."""
+    if isinstance(client, RunnerProgressConfig):
+        client = RunnerProgressClient(client)
+
+    if not isinstance(client, RunnerProgressClient):
+        raise TypeError("Expected a RunnerProgressClient or RunnerProgressConfig.")
+
+    token = _active_client.set(client)
+    try:
+        yield client
+    finally:
+        _active_client.reset(token)
+
+
 _default_client: Optional[RunnerProgressClient] = None
 _default_client_lock = threading.Lock()
 
 
 def get_default_client() -> RunnerProgressClient:
     global _default_client
+
+    active = _active_client.get()
+    if active is not None:
+        return active
 
     with _default_client_lock:
         if _default_client is None:

@@ -120,6 +120,51 @@ tanto em `addItem(..., service_item_code="NFE")` quanto nos dicionários de
 `addItems`. O campo é opcional; com ele, o relatório de uso de serviço atribui o
 item de transação a esse item de serviço em vez de usar a chave da transação.
 
+## Execuções concorrentes
+
+Abra um contexto por execução dentro de cada tarefa. As funções de
+`runner` usam o cliente ativo sem alterar `os.environ`.
+
+```python
+import asyncio
+import runner
+
+
+async def processar(execution_id, token):
+    config = runner.RunnerProgressConfig(
+        progress_url="https://progress.example.org",
+        execution_id=execution_id,
+        token=token,
+    )
+    with runner.execution_context(config):
+        tx = await asyncio.to_thread(runner.create_transaction, key="lote")
+        await asyncio.to_thread(tx.finish, status="success")
+
+
+async def executar(token_a, token_b):
+    await asyncio.gather(processar("a", token_a), processar("b", token_b))
+```
+
+Cada entrada com uma configuração cria um cliente com sequência iniciada
+em zero. Para personalizar o transporte ou ativar `raise_on_error`, passe
+um `RunnerProgressClient` a `runner.execution_context(client)`. Reutilizar o
+mesmo cliente compartilha o contador e o transporte. Uma transação mantém
+o cliente que a criou.
+
+Ao sair do bloco, inclusive por exceção, o SDK restaura o cliente anterior.
+Fora dos contextos, as funções continuam usando o cliente padrão, configurado
+na primeira chamada pelas variáveis de ambiente abaixo.
+
+- **Tarefas** criadas com `asyncio.create_task` herdam o cliente ativo na
+  criação. Aguarde as subtarefas antes de encerrar a execução.
+- **Threads** recebem o contexto via `asyncio.to_thread`, que também evita
+  bloquear o loop com as chamadas HTTP síncronas. Com `ThreadPoolExecutor`,
+  use `pool.submit(contextvars.copy_context().run, funcao)` com uma nova
+  cópia por envio.
+- **Processos** devem receber a configuração por um canal seguro e abrir
+  seu próprio contexto no processo de destino. Não dependa de estado herdado
+  por `fork`. Os contadores são locais a cada cliente.
+
 ## Ambiente do Runner
 
 O Runner injeta estas variáveis nos processos de automação:
