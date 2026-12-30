@@ -238,3 +238,50 @@ def test_repeated_completion_keeps_output(delay):
     sdk = client("complete", send)
     assert sdk.complete(status="success", output_data={"key": 1})["ok"]
     assert send.call_args_list == [send.call_args] * 2
+
+
+def test_managed_workers_isolate_requests_and_recover_after_failure():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    barrier = Barrier(2, timeout=5)
+
+    def job(name):
+        previous = runner.get_default_client()
+        get = Mock(return_value=(200, {**REQUEST, "id": name, "data": None}))
+        send = Mock(return_value=(200, {"transaction": {"id": name}}))
+        cfg = RunnerProgressConfig("https://demo.example", name, "test-" + name)
+        sdk = RunnerProgressClient(cfg, managed=True, getter=get, sender=send)
+        try:
+            with runner.execution_context(sdk):
+                barrier.wait()
+                request = runner.get_current_request()
+                assert request["id"] == name
+                tx = runner.create_transaction(key="job", request_id=request["id"])
+                tx.add_items(
+                    [
+                        {
+                            "serviceItemCode": "S",
+                            "unitKey": "U",
+                            "status": "success",
+                            "value": name,
+                        }
+                    ]
+                )
+                assert [c.args[1]["seq"] for c in send.call_args_list] == [0, 1]
+                for event in get.call_args_list + send.call_args_list:
+                    assert event.args[2]["Authorization"] == "Bearer test-" + name
+                    assert "/executions/" + name + "/" in event.args[0]
+                if name == "B1":
+                    raise RuntimeError("interrupted")
+        finally:
+            assert runner.get_default_client() is previous
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = [pool.submit(job, name) for name in ("A1", "B1")]
+        first.result(timeout=10)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            second.result(timeout=10)
+        pending = [pool.submit(job, name) for name in ("C1", "A2")]
+        for future in pending:
+            future.result(timeout=10)

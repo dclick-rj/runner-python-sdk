@@ -255,8 +255,12 @@ class RunnerProgressClient:
     def get_current_request(self) -> JsonObject:
         request = self._managed_call("/request")
         if (
-            not request.get("id")
-            or not {"identification", "data", "services"} <= request.keys()
+            not isinstance(request.get("id"), str)
+            or not request["id"].strip()
+            or not isinstance(request.get("identification"), str)
+            or "data" not in request
+            or not isinstance(request["data"], (dict, type(None)))
+            or not isinstance(request.get("services"), list)
         ):
             raise RunnerProgressError("Invalid request response.")
         return request
@@ -292,7 +296,7 @@ class RunnerProgressClient:
 
     def renew(self) -> JsonObject:
         result = self._managed_call("/renew", {})
-        if not result.get("expiresAt"):
+        if not isinstance(result.get("expiresAt"), str) or not result["expiresAt"]:
             raise RunnerProgressError("Invalid renewal response.")
         return result
 
@@ -447,7 +451,9 @@ class RunnerProgressClient:
         items: Iterable[TransactionItemInput],
     ) -> TransactionReportResult:
         cleaned_transaction_id = transaction_id.strip()
-        if not cleaned_transaction_id:
+        if not cleaned_transaction_id or (
+            self.managed and cleaned_transaction_id in (".", "..")
+        ):
             return self._failure_without_seq("transaction_id must be non-empty.")
 
         payload: JsonObject = {
@@ -746,7 +752,9 @@ class Transaction:
         try:
             self.finish(
                 status=FinalTransactionStatus.FAILED,
-                message=str(exc) or type(exc).__name__,
+                message=type(exc).__name__
+                if self._client.managed
+                else str(exc) or type(exc).__name__,
             )
         except Exception:
             pass
@@ -1213,15 +1221,21 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _managed_get(url, payload, headers, timeout):
+def _managed_get(
+    url: str, payload: JsonObject, headers: Mapping[str, str], timeout: float
+) -> Tuple[int, Optional[JsonObject]]:
     return _managed_http(url, None, headers, timeout)
 
 
-def _managed_post(url, payload, headers, timeout):
+def _managed_post(
+    url: str, payload: JsonObject, headers: Mapping[str, str], timeout: float
+) -> Tuple[int, Optional[JsonObject]]:
     return _managed_http(url, json.dumps(payload).encode(), headers, timeout)
 
 
-def _managed_http(url, data, headers, timeout):
+def _managed_http(
+    url: str, data: Optional[bytes], headers: Mapping[str, str], timeout: float
+) -> Tuple[int, Optional[JsonObject]]:
     request = Request(url, data=data, headers=dict(headers))
     try:
         with build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
