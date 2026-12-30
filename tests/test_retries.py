@@ -87,6 +87,14 @@ def test_disconnect_during_tls_handshake():
     assert len(attempts) == 3
 
 
+def test_openssl_unexpected_eof():
+    error = ssl.SSLError()
+    error.reason = "UNEXPECTED_EOF_WHILE_READING"
+    send = Mock(side_effect=[URLError(error), (200, {"ok": True})])
+    assert client("eof", send).complete(status="success", output_data={})["ok"]
+    assert send.call_count == 2
+
+
 @pytest.mark.parametrize(
     "error, attempts",
     [

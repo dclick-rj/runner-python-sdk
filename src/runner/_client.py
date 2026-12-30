@@ -7,6 +7,7 @@ import math
 import os
 import socket
 import ssl
+import sys
 import threading
 import time
 from contextlib import contextmanager, nullcontext
@@ -1211,7 +1212,10 @@ def _transient(exc: BaseException) -> bool:
     if isinstance(exc, socket.gaierror):
         return exc.errno == socket.EAI_AGAIN
     if isinstance(exc, ssl.SSLError):
-        return isinstance(exc, ssl.SSLEOFError)
+        # Older Python builds can expose OpenSSL 3 EOF as a generic SSLError.
+        return isinstance(exc, ssl.SSLEOFError) or (
+            getattr(exc, "reason", None) == "UNEXPECTED_EOF_WHILE_READING"
+        )
     # socket.timeout is distinct from TimeoutError on Python 3.9.
     return isinstance(
         exc, (socket.timeout, TimeoutError, ConnectionError, IncompleteRead)
@@ -1268,10 +1272,25 @@ def _managed_post(
     return _managed_http(url, json.dumps(payload).encode(), headers, timeout)
 
 
+class _ManagedSocket(ssl.SSLSocket):
+    def do_handshake(self, block=False):
+        try:
+            return super().do_handshake(block)
+        except FileNotFoundError as exc:
+            # Python 3.9 can surface stale ENOENT on EOF during a TLS handshake.
+            # Never reinterpret errors for actual files or certificate validation.
+            if exc.filename is not None:
+                raise
+            raise ConnectionResetError("TLS handshake interrupted") from exc
+
+
 @lru_cache(maxsize=1)
 def _tls_context() -> ssl.SSLContext:
     # Reuse verified trust settings across retries without sharing connections.
-    return ssl.create_default_context()
+    context = ssl.create_default_context()
+    if sys.version_info[:2] == (3, 9):
+        context.sslsocket_class = _ManagedSocket
+    return context
 
 
 def _managed_http(
