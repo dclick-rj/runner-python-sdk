@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import threading
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+from http.client import IncompleteRead
 from typing import (
     Any,
     Callable,
@@ -21,8 +24,8 @@ from typing import (
     Union,
 )
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.parse import quote, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from typing_extensions import Literal
 
@@ -34,9 +37,11 @@ class RequestStatus(str, Enum):
     ERRO = "erro"
     CANCELADA = "cancelada"
 
+
 class RequestEventStatus(str, Enum):
-    SUCESSO = "erro"
+    SUCESSO = "sucesso"
     ERRO = "erro"
+
 
 class TransactionStatus(str, Enum):
     RUNNING = "running"
@@ -92,7 +97,7 @@ class RunnerProgressError(RuntimeError):
 class RunnerProgressConfig:
     progress_url: Optional[str]
     execution_id: Optional[str]
-    token: Optional[str]
+    token: Optional[str] = field(repr=False)
     timeout: float = 5.0
 
     @classmethod
@@ -209,10 +214,87 @@ class RunnerProgressClient:
         *,
         sender: Optional[Sender] = None,
         raise_on_error: bool = False,
+        managed: bool = False,
+        getter: Optional[Sender] = None,
     ) -> None:
         self.config = config or RunnerProgressConfig.from_env()
-        self.raise_on_error = raise_on_error
-        self._sender = sender or _send_json
+        self.managed = managed
+        self.raise_on_error = managed or raise_on_error
+        self._sender = sender or (_managed_post if managed else _send_json)
+        self._getter = getter or _managed_get
+        if managed:
+            _validate_managed_config(self.config)
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.config.token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "runner-python-sdk/0.2.0",
+        }
+
+    def _managed_call(
+        self, path: str, payload: Optional[JsonObject] = None
+    ) -> JsonObject:
+        endpoint = self.config.transaction_url()
+        if not self.managed or not endpoint:
+            raise RunnerProgressError("This operation requires managed=True.")
+        url = endpoint.rsplit("/", 1)[0] + path
+        _, response = _deliver(
+            self._getter if payload is None else self._sender,
+            url,
+            payload or {},
+            self._headers(),
+            self.config.timeout,
+            safe=payload is None or path == "/complete",
+        )
+        if not isinstance(response, dict):
+            raise RunnerProgressError("Invalid managed response.")
+        return response
+
+    def get_current_request(self) -> JsonObject:
+        request = self._managed_call("/request")
+        if (
+            not request.get("id")
+            or not {"identification", "data", "services"} <= request.keys()
+        ):
+            raise RunnerProgressError("Invalid request response.")
+        return request
+
+    def is_delivered(self, *, service_item_code: str, unit_key: str) -> bool:
+        query = urlencode(
+            {
+                "serviceItemCode": _required(service_item_code, "service_item_code"),
+                "unitKey": _unit_key(unit_key),
+            }
+        )
+        delivered = self._managed_call("/delivery?" + query).get("delivered")
+        if not isinstance(delivered, bool):
+            raise RunnerProgressError("Invalid delivery response.")
+        return delivered
+
+    def complete(
+        self, *, status: ExecutionCompletionStatusValue, output_data: Mapping[str, Any]
+    ) -> JsonObject:
+        value = _enum_value(status, ExecutionCompletionStatus, "status")
+        if value == "stopped" or not isinstance(output_data, Mapping):
+            raise ValueError("Expected success or error and an output_data object.")
+        result = self._managed_call(
+            "/complete",
+            {
+                "status": value,
+                "outputData": dict(output_data),
+            },
+        )
+        if result.get("ok") is not True:
+            raise RunnerProgressError("Completion not confirmed.")
+        return result
+
+    def renew(self) -> JsonObject:
+        result = self._managed_call("/renew", {})
+        if not result.get("expiresAt"):
+            raise RunnerProgressError("Invalid renewal response.")
+        return result
 
     @property
     def is_available(self) -> bool:
@@ -264,6 +346,8 @@ class RunnerProgressClient:
             items=items,
         )
 
+        if self.managed and not result.transaction_id:
+            raise RunnerProgressError("Missing transaction id.")
         return Transaction(
             client=self,
             key=key,
@@ -341,6 +425,7 @@ class RunnerProgressClient:
         message: Optional[str] = None,
         value: Any,
         service_item_code: Optional[str] = None,
+        unit_key: Optional[str] = None,
     ) -> TransactionReportResult:
         return self.add_transaction_items(
             transaction_id=transaction_id,
@@ -350,6 +435,7 @@ class RunnerProgressClient:
                     "message": message,
                     "value": value,
                     "service_item_code": service_item_code,
+                    "unit_key": unit_key,
                 }
             ],
         )
@@ -453,6 +539,7 @@ class RunnerProgressClient:
         self,
         item: TransactionItemInput,
     ) -> JsonObject:
+        unit_key = item.get("unit_key", item.get("unitKey"))
         service_item_code = item.get("service_item_code")
         if service_item_code is None:
             service_item_code = item.get("serviceItemCode")
@@ -462,6 +549,7 @@ class RunnerProgressClient:
             message=item.get("message"),
             value=item["value"],
             service_item_code=service_item_code,
+            unit_key=unit_key,
         )
 
     def _build_transaction_item_payload(
@@ -471,6 +559,7 @@ class RunnerProgressClient:
         message: Optional[str],
         value: Any,
         service_item_code: Optional[str] = None,
+        unit_key: Optional[str] = None,
     ) -> JsonObject:
         status_value = _enum_value(status, TransactionItemStatus, "item status")
         if status_value == TransactionItemStatus.ERROR.value and (
@@ -491,6 +580,10 @@ class RunnerProgressClient:
             "serviceItemCode",
             _clean_env_value(service_item_code),
         )
+        if self.managed:
+            _required(service_item_code, "service_item_code")
+        if self.managed or unit_key is not None:
+            payload["unitKey"] = _unit_key(unit_key)
         return payload
 
     def _emit_to_url(
@@ -505,24 +598,22 @@ class RunnerProgressClient:
         if endpoint is None:
             return TransactionReportResult(sent=False, noop=True)
 
-        headers = {
-            "Authorization": f"Bearer {self.config.token}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "User-Agent": "runner-python-sdk/0.2.0",
-        }
+        headers = self._headers()
 
         sequence = _sequence_for(endpoint)
         with sequence.lock:
             seq = sequence.next_seq
             sequence.next_seq += 1
             try:
-                status_code, response = self._sender(
-                    url,
-                    {"seq": seq, **payload},
-                    headers,
-                    self.config.timeout,
-                )
+                body = {"seq": seq, **payload}
+                if self.managed:
+                    status_code, response = _deliver(
+                        self._sender, url, body, headers, self.config.timeout, safe=True
+                    )
+                else:
+                    status_code, response = self._sender(
+                        url, body, headers, self.config.timeout
+                    )
             except Exception as exc:  # noqa: BLE001 - strict mode re-raises below.
                 return self._failure(seq, str(exc), exc)
 
@@ -547,20 +638,17 @@ class RunnerProgressClient:
         if not self.config.is_available or url is None or self.config.token is None:
             return CompletionStatusReportResult(sent=False, noop=True)
 
-        headers = {
-            "Authorization": f"Bearer {self.config.token}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "User-Agent": "runner-python-sdk/0.2.0",
-        }
+        headers = self._headers()
 
         try:
-            status_code, response = self._sender(
-                url,
-                payload,
-                headers,
-                self.config.timeout,
-            )
+            if self.managed:
+                status_code, response = _deliver(
+                    self._sender, url, payload, headers, self.config.timeout, safe=False
+                )
+            else:
+                status_code, response = self._sender(
+                    url, payload, headers, self.config.timeout
+                )
         except Exception as exc:  # noqa: BLE001 - strict mode re-raises below.
             return self._completion_status_failure(str(exc), exc)
 
@@ -639,7 +727,9 @@ class Transaction:
         self.creation_result = creation_result
 
     def __enter__(self) -> "Transaction":
-        self.report(status=TransactionStatus.RUNNING)
+        result = self.report(status=TransactionStatus.RUNNING)
+        if self._client.managed and not result.transaction_id:
+            raise RunnerProgressError("Missing transaction id.")
         return self
 
     def __exit__(
@@ -652,14 +742,14 @@ class Transaction:
             self.finish(status=FinalTransactionStatus.SUCCESS)
             return False
 
-        error_message = str(exc)
-        if not error_message and exc_type is not None:
-            error_message = exc_type.__name__
-
-        self.finish(
-            status=FinalTransactionStatus.FAILED,
-            message=error_message or "Transaction failed.",
-        )
+        # A secondary reporting failure must not mask the business exception.
+        try:
+            self.finish(
+                status=FinalTransactionStatus.FAILED,
+                message=str(exc) or type(exc).__name__,
+            )
+        except Exception:
+            pass
         return False
 
     def report(
@@ -709,12 +799,14 @@ class Transaction:
         message: Optional[str] = None,
         value: Any,
         service_item_code: Optional[str] = None,
+        unit_key: Optional[str] = None,
     ) -> TransactionReportResult:
         return self.add_item(
             status=status,
             message=message,
             value=value,
             service_item_code=service_item_code,
+            unit_key=unit_key,
         )
 
     def add_item(
@@ -724,6 +816,7 @@ class Transaction:
         message: Optional[str] = None,
         value: Any,
         service_item_code: Optional[str] = None,
+        unit_key: Optional[str] = None,
     ) -> TransactionReportResult:
         if self.id is None:
             return self._missing_transaction_id_result()
@@ -734,6 +827,7 @@ class Transaction:
             message=message,
             value=value,
             service_item_code=service_item_code,
+            unit_key=unit_key,
         )
         self._apply_result(result)
         return result
@@ -916,6 +1010,36 @@ def is_available() -> bool:
     return get_default_client().is_available
 
 
+def get_current_request() -> JsonObject:
+    return get_default_client().get_current_request()
+
+
+def is_delivered(*, service_item_code: str, unit_key: str) -> bool:
+    return get_default_client().is_delivered(
+        service_item_code=service_item_code, unit_key=unit_key
+    )
+
+
+def complete(
+    *, status: ExecutionCompletionStatusValue, output_data: Mapping[str, Any]
+) -> JsonObject:
+    return get_default_client().complete(status=status, output_data=output_data)
+
+
+def renew() -> JsonObject:
+    return get_default_client().renew()
+
+
+def _unit_key(key: Optional[str]) -> str:
+    return _required(key, "unit_key")
+
+
+def _required(key: Optional[str], name: str) -> str:
+    if not isinstance(key, str) or not key.strip():
+        raise ValueError(f"{name} must be a non-empty string.")
+    return key.strip()
+
+
 def _clean_env_value(value: Optional[str]) -> Optional[str]:
     if value is None:
         return None
@@ -1020,3 +1144,93 @@ def _decode_response(body: Union[bytes, bytearray]) -> Optional[JsonObject]:
 
     parsed = json.loads(decoded)
     return parsed if isinstance(parsed, dict) else {"value": parsed}
+
+
+def _validate_managed_config(config: RunnerProgressConfig) -> None:
+    try:
+        url = urlsplit(config.progress_url or "")
+        valid = (
+            bool(url.hostname)
+            and (
+                url.scheme == "https"
+                or (
+                    url.scheme == "http"
+                    and url.hostname in ("localhost", "127.0.0.1", "::1")
+                )
+            )
+            and url.port != 0
+            and url.username is None
+            and not url.query
+            and not url.fragment
+            and config.execution_id not in (".", "..")
+            and all(
+                v and v.strip() == v and not any(c.isspace() for c in v)
+                for v in (config.progress_url, config.execution_id, config.token)
+            )
+            and math.isfinite(config.timeout)
+            and config.timeout > 0
+        )
+    except (TypeError, ValueError):
+        valid = False
+    if not valid:
+        raise RunnerProgressError("Invalid or missing managed configuration.")
+
+
+def _deliver(
+    sender: Sender,
+    url: str,
+    payload: JsonObject,
+    headers: Mapping[str, str],
+    timeout: float,
+    *,
+    safe: bool,
+) -> Tuple[int, Optional[JsonObject]]:
+    # Freeze nested caller data before the first attempt.
+    body = json.dumps(payload, allow_nan=False)
+    attempts = 3 if safe else 1
+    for attempt in range(attempts):
+        try:
+            code, result = sender(url, json.loads(body), dict(headers), timeout)
+        except (TimeoutError, ConnectionError, IncompleteRead):
+            message = "Managed connection interrupted."
+        except Exception:
+            raise RunnerProgressError("Managed transport failed.") from None
+        else:
+            if 200 <= code < 300:
+                if result is not None and not isinstance(result, dict):
+                    raise RunnerProgressError("Invalid managed response.")
+                return code, result
+            message = f"Managed endpoint returned HTTP {code}."
+            if code not in (408, 429, 500, 502, 503, 504):
+                break
+        if attempt + 1 < attempts:
+            time.sleep(0.25 * 2**attempt)
+    raise RunnerProgressError(message)
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _managed_get(url, payload, headers, timeout):
+    return _managed_http(url, None, headers, timeout)
+
+
+def _managed_post(url, payload, headers, timeout):
+    return _managed_http(url, json.dumps(payload).encode(), headers, timeout)
+
+
+def _managed_http(url, data, headers, timeout):
+    request = Request(url, data=data, headers=dict(headers))
+    try:
+        with build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
+            body = response.read()
+            return response.status, json.loads(body) if body else None
+    except HTTPError as exc:
+        exc.close()
+        return exc.code, None
+    except URLError as exc:
+        if isinstance(exc.reason, (ConnectionError, TimeoutError)):
+            raise exc.reason from None
+        raise
