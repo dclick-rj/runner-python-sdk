@@ -299,7 +299,7 @@ class RunnerProgressClient:
         endpoint = self.config.transaction_url()
         if not self.managed or not endpoint or not content.startswith(b"%PDF-") or len(content) > 10485760:
             raise RunnerProgressError("Invalid managed PDF.")
-        url = endpoint.rsplit("/", 1)[0] + "/documents/" + str(UUID(unit["serviceItemId"]))
+        url = endpoint.rsplit("/", 1)[0] + "/unit-documents/" + str(UUID(unit["serviceItemId"]))
         headers = dict(self._headers())
         headers.update({"Content-Type": "application/pdf", "X-Unit-Key": str(UUID(unit["unitKey"])),
                         "X-Content-Sha256": hashlib.sha256(content).hexdigest()})
