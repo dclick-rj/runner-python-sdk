@@ -289,11 +289,16 @@ def test_managed_workers_isolate_requests_and_recover_after_failure():
 
 def test_pending_units_threaded():
     from concurrent.futures import ThreadPoolExecutor
-    units = [{"unitKey": k, "serviceItemCode": "CND_CNDT", "input": {}} for k in ("a", "b")]
+
+    units = [
+        {"unitKey": k, "serviceItemCode": "CND_CNDT", "input": {}} for k in ("a", "b")
+    ]
     calls = []
+
     def send(url, payload, headers, timeout):
         calls.append(payload)
         return 200, {"transaction": {"id": "tid"}}
+
     sdk = client("units", send, lambda *args: (200, dict(REQUEST, pendingItems=units)))
     a, b = sdk.pending_items()
     tx = sdk.create_transaction(key="docs")
