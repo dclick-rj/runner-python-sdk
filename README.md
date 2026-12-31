@@ -352,3 +352,13 @@ o wheel guardado com `python -m pip install --force-reinstall ./anterior/runner_
 Execute um teste local antes de retomar os trabalhos. A pinagem
 `runner-python-sdk==0.2.0` sozinha não distingue esses builds.
 
+
+### Managed batches
+
+Use one managed client per execution. Call `client.pending_items()` once and
+distribute the returned rows to workers. For each row use
+`transaction.success(row, {})` or `transaction.fail(row, "TIMEOUT")`.
+If the deployment enables document storage, call `client.upload_pdf(row, pdf_bytes)`
+before reporting success. Join all workers before finishing the transaction and
+calling complete. A new execution receives only pending rows. Never generate a
+new key for a retry or log row contents.

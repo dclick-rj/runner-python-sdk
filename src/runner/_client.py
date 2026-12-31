@@ -278,6 +278,36 @@ class RunnerProgressClient:
             raise RunnerProgressError("Invalid request response.")
         return request
 
+    def pending_items(self) -> list[JsonObject]:
+        """Return the server's ordered work list. Never infer units from codes."""
+        rows = self.get_current_request().get("pendingItems")
+        if not isinstance(rows, list):
+            raise RunnerProgressError("Missing unit plan.")
+        seen = set()
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("input"), dict):
+                raise RunnerProgressError("Invalid unit plan.")
+            key = _unit_key(row.get("unitKey"))
+            _required(row.get("serviceItemCode"), "serviceItemCode")
+            if key in seen:
+                raise RunnerProgressError("Duplicate unit.")
+            seen.add(key)
+        return rows
+
+    def upload_pdf(self, unit: Mapping[str, Any], content: bytes) -> str:
+        from uuid import UUID
+        endpoint = self.config.transaction_url()
+        if not self.managed or not endpoint or not content.startswith(b"%PDF-") or len(content) > 10485760:
+            raise RunnerProgressError("Invalid managed PDF.")
+        url = endpoint.rsplit("/", 1)[0] + "/documents/" + str(UUID(unit["serviceItemId"]))
+        headers = dict(self._headers())
+        headers.update({"Content-Type": "application/pdf", "X-Unit-Key": str(UUID(unit["unitKey"])),
+                        "X-Content-Sha256": hashlib.sha256(content).hexdigest()})
+        status, response = _managed_http(url, content, headers, self.config.timeout, method="PUT")
+        if status != 200 or not response or not isinstance(response.get("id"), str):
+            raise RunnerProgressError("Document not confirmed.")
+        return response["id"]
+
     def is_delivered(self, *, service_item_code: str, unit_key: str) -> bool:
         query = urlencode(
             {
@@ -839,6 +869,14 @@ class Transaction:
             unit_key=unit_key,
         )
 
+    def success(self, unit: Mapping[str, Any], value: Mapping[str, Any]) -> TransactionReportResult:
+        return self.add_item(status="success", unit_key=unit["unitKey"],
+                             service_item_code=unit["serviceItemCode"], value=dict(value))
+
+    def fail(self, unit: Mapping[str, Any], code: str) -> TransactionReportResult:
+        return self.add_item(status="error", message="Unit failed", unit_key=unit["unitKey"],
+                             service_item_code=unit["serviceItemCode"], value={"codigoerro": code})
+
     def add_item(
         self,
         *,
@@ -1294,9 +1332,9 @@ def _tls_context() -> ssl.SSLContext:
 
 
 def _managed_http(
-    url: str, data: Optional[bytes], headers: Mapping[str, str], timeout: float
+    url: str, data: Optional[bytes], headers: Mapping[str, str], timeout: float, *, method: Optional[str] = None
 ) -> Tuple[int, Optional[JsonObject]]:
-    request = Request(url, data=data, headers=dict(headers))
+    request = Request(url, data=data, headers=dict(headers), method=method)
     try:
         handlers = [_NoRedirect()]
         if request.type == "https":
