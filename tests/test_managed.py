@@ -285,3 +285,26 @@ def test_managed_workers_isolate_requests_and_recover_after_failure():
         pending = [pool.submit(job, name) for name in ("C1", "A2")]
         for future in pending:
             future.result(timeout=10)
+
+
+def test_pending_units_threaded():
+    from concurrent.futures import ThreadPoolExecutor
+
+    units = [
+        {"unitKey": k, "serviceItemCode": "CND_CNDT", "input": {}} for k in ("a", "b")
+    ]
+    calls = []
+
+    def send(url, payload, headers, timeout):
+        calls.append(payload)
+        return 200, {"transaction": {"id": "tid"}}
+
+    sdk = client("units", send, lambda *args: (200, dict(REQUEST, pendingItems=units)))
+    a, b = sdk.pending_items()
+    tx = sdk.create_transaction(key="docs")
+    with ThreadPoolExecutor(2) as pool:
+        jobs = [pool.submit(tx.success, a, {}), pool.submit(tx.fail, b, "TIMEOUT")]
+        for job in jobs:
+            job.result()
+    assert [x["seq"] for x in calls] == [0, 1, 2]
+    assert {x["items"][0]["unitKey"] for x in calls[1:]} == {"a", "b"}
